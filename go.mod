@@ -1,8 +1,5 @@
 module github.com/nadimattari/filechecker
 
-go 1.16
+go 1.18
 
-require (
-	github.com/h2non/filetype v1.1.3
-	gopkg.in/go-playground/assert.v1 v1.2.1
-)
+require github.com/h2non/filetype v1.1.3

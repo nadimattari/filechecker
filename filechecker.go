@@ -1,11 +1,18 @@
 package filechecker
 
 import (
+	"io"
 	"mime/multipart"
+	"strings"
 
 	"github.com/h2non/filetype"
-	"github.com/h2non/filetype/types"
 )
+
+// headerSize is the number of leading bytes read to sniff a file's type.
+// It is large enough for every matcher supported by h2non/filetype, including
+// ISO9660 (which inspects byte 32773) and OOXML documents (which scan roughly
+// the first 8 KiB).
+const headerSize = 32774
 
 const (
 	TypeAPPLICATION = "Application"
@@ -35,6 +42,7 @@ const (
 	ExtArchiveGZ     = "gz"
 	ExtArchiveISO    = "iso"
 	ExtArchiveLZ     = "lz"
+	ExtArchiveMACHO  = "macho"
 	ExtArchiveNES    = "nes"
 	ExtArchivePDF    = "pdf"
 	ExtArchivePS     = "ps"
@@ -77,6 +85,7 @@ const (
 	ExtImgHEIF = "heif"
 	ExtImgICO  = "ico"
 	ExtImgJPG  = "jpg"
+	ExtImgJP2  = "jp2"
 	ExtImgJXR  = "jxr"
 	ExtImgPNG  = "png"
 	ExtImgPSD  = "psd"
@@ -106,8 +115,8 @@ type FileChecker struct {
 	authorisedExtensions map[string]bool
 
 	// a dictionary of extensions with their corresponding file types.
-	// _dictionary[ext] = typ
-	_dictionary map[string]string
+	// dictionary[ext] = typ
+	dictionary map[string]string
 }
 
 var (
@@ -134,6 +143,7 @@ var (
 			ExtArchiveGZ:     false,
 			ExtArchiveISO:    false,
 			ExtArchiveLZ:     false,
+			ExtArchiveMACHO:  false,
 			ExtArchiveNES:    false,
 			ExtArchivePDF:    true, // allowed by default.
 			ExtArchivePS:     false,
@@ -184,6 +194,7 @@ var (
 			ExtImgHEIF: false,
 			ExtImgICO:  false,
 			ExtImgJPG:  true, // allowed by default.
+			ExtImgJP2:  false,
 			ExtImgJXR:  false,
 			ExtImgPNG:  true, // allowed by default.
 			ExtImgPSD:  false,
@@ -206,22 +217,24 @@ var (
 	}
 )
 
-// GetFileChecker returns an instance of FileChecker.
-func GetFileChecker(file *multipart.FileHeader) *FileChecker {
+// NewFileChecker returns an instance of FileChecker.
+func NewFileChecker(file *multipart.FileHeader) *FileChecker {
 	var (
-		authorisedTypes      = make(map[string]bool, 0)
-		authorisedExtensions = make(map[string]bool, 0)
-		_dictionary          = make(map[string]string, 0)
+		authorisedTypes      = make(map[string]bool)
+		authorisedExtensions = make(map[string]bool)
+		dictionary           = make(map[string]string)
 	)
 
 	// default authorised extensions
 	for typ, extensions := range availableExtensions {
 		for ext, authorised := range extensions {
+			normalised := normalizeExtension(ext)
+			dictionary[normalised] = typ
+
 			if authorised {
 				authorisedTypes[typ] = true
-				authorisedExtensions[ext] = true
+				authorisedExtensions[normalised] = true
 			}
-			_dictionary[ext] = typ
 		}
 	}
 
@@ -229,8 +242,15 @@ func GetFileChecker(file *multipart.FileHeader) *FileChecker {
 		file:                 file,
 		authorisedTypes:      authorisedTypes,
 		authorisedExtensions: authorisedExtensions,
-		_dictionary:          _dictionary,
+		dictionary:           dictionary,
 	}
+}
+
+// GetFileChecker is an alias for NewFileChecker.
+//
+// Deprecated: use NewFileChecker instead.
+func GetFileChecker(file *multipart.FileHeader) *FileChecker {
+	return NewFileChecker(file)
 }
 
 // SetFile sets the file to be checked.
@@ -242,19 +262,24 @@ func (fc *FileChecker) SetFile(file *multipart.FileHeader) {
 
 // SetExtensions sets authorised extensions.
 func (fc *FileChecker) SetExtensions(extensions []string) {
+	fc.initMaps()
+
 	for _, ext := range extensions {
-		if typ, found := fc._dictionary[ext]; found {
+		normalised := normalizeExtension(ext)
+		if typ, found := fc.dictionary[normalised]; found {
 			fc.authorisedTypes[typ] = true
-			fc.authorisedExtensions[ext] = true
+			fc.authorisedExtensions[normalised] = true
 		}
 	}
 }
 
 // UnsetExtensions unsets types that were authorised.
 func (fc *FileChecker) UnsetExtensions(extensions []string) {
+	fc.initMaps()
+
 	// un-authorise the extensions we've been requested
 	for _, ext := range extensions {
-		fc.authorisedExtensions[ext] = false
+		fc.authorisedExtensions[normalizeExtension(ext)] = false
 	}
 
 	// we un-authorised all types (to re-authorise later below)
@@ -266,85 +291,102 @@ func (fc *FileChecker) UnsetExtensions(extensions []string) {
 	// corresponding type(s)
 	for ext, authorised := range fc.authorisedExtensions {
 		if authorised {
-			typ, _ := fc._dictionary[ext]
-			fc.authorisedTypes[typ] = true
+			if typ, found := fc.dictionary[ext]; found {
+				fc.authorisedTypes[typ] = true
+			}
 		}
+	}
+}
+
+// initMaps makes the zero value of FileChecker usable.
+func (fc *FileChecker) initMaps() {
+	if fc.authorisedTypes == nil {
+		fc.authorisedTypes = make(map[string]bool)
+	}
+	if fc.authorisedExtensions == nil {
+		fc.authorisedExtensions = make(map[string]bool)
+	}
+	if fc.dictionary == nil {
+		fc.dictionary = make(map[string]string)
 	}
 }
 
 // IsAuthorised tells us whether the file is authorised (type and extension).
 func (fc *FileChecker) IsAuthorised() bool {
-	var (
-		err  error
-		file multipart.File
-		kind types.Type
-
-		// file header, first 261 bytes (to be read further below)
-		// see https://www.garykessler.net/library/file_sigs.html
-		header = make([]byte, 261)
-	)
-
-	// file was not provided or wrongly provided
-	if fc.file == nil {
+	if fc == nil || fc.file == nil {
 		return false
 	}
 
-	// cannot open
-	if file, err = fc.file.Open(); err != nil {
+	file, err := fc.file.Open()
+	if err != nil {
 		return false
 	}
+	defer func() { _ = file.Close() }()
 
-	// cannot read header
-	if _, err = file.Read(header); err != nil {
+	// Read as much of the header as possible. A short file is not an error:
+	// matchers are expected to inspect only the bytes that are available.
+	header := make([]byte, headerSize)
+	n, err := io.ReadFull(file, header)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return false
 	}
+	header = header[:n]
 
 	// cannot match header
-	if kind, err = filetype.Match(header); err != nil {
+	kind, err := filetype.Match(header)
+	if err != nil || kind == filetype.Unknown {
 		return false
 	}
 
 	// verify authorised types
-	if authorised := fc.isTypeAuthorised(header); !authorised {
+	if !fc.isTypeAuthorised(header) {
 		return false
 	}
 
 	// extension not among those available or available extension is not
 	// authorised (set to false)
-	if authorised, found := fc.authorisedExtensions[kind.Extension]; !authorised || !found {
-		return false
-	}
+	authorised, found := fc.authorisedExtensions[normalizeExtension(kind.Extension)]
+	return found && authorised
+}
 
-	return true
+// normalizeExtension makes extension handling case-insensitive and tolerant
+// of a leading dot. "zstd" is normalised to "zst" because that is the
+// extension reported by h2non/filetype for Zstandard files.
+func normalizeExtension(ext string) string {
+	ext = strings.ToLower(strings.TrimLeft(strings.TrimSpace(ext), "."))
+	if ext == "zstd" {
+		return "zst"
+	}
+	return ext
 }
 
 // isTypeAuthorised is a private method. Checks if type of file is authorised.
 func (fc *FileChecker) isTypeAuthorised(header []byte) bool {
-	if _, authorised := fc.authorisedTypes[TypeAPPLICATION]; authorised && filetype.IsApplication(header) {
+	if fc.authorisedTypes[TypeAPPLICATION] && filetype.IsApplication(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeARCHIVE]; authorised && filetype.IsArchive(header) {
+	if fc.authorisedTypes[TypeARCHIVE] && filetype.IsArchive(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeAUDIO]; authorised && filetype.IsAudio(header) {
+	if fc.authorisedTypes[TypeAUDIO] && filetype.IsAudio(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeDOCUMENTS]; authorised && filetype.IsDocument(header) {
+	if fc.authorisedTypes[TypeDOCUMENTS] && filetype.IsDocument(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeFONT]; authorised && filetype.IsFont(header) {
+	if fc.authorisedTypes[TypeFONT] && filetype.IsFont(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeIMAGE]; authorised && filetype.IsImage(header) {
+	if fc.authorisedTypes[TypeIMAGE] && filetype.IsImage(header) {
 		return true
 	}
 
-	if _, authorised := fc.authorisedTypes[TypeVIDEO]; authorised && filetype.IsVideo(header) {
+	if fc.authorisedTypes[TypeVIDEO] && filetype.IsVideo(header) {
 		return true
 	}
 
